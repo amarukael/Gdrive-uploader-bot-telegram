@@ -4,10 +4,12 @@ use reqwest::multipart;
 use serde_json::Value;
 use sqlx::PgPool;
 
+#[tracing::instrument(skip(client, pool), fields(trace_id = %trace_id))]
 pub async fn refresh_access_token(
     client: &reqwest::Client,
     pool: &PgPool,
     user_id: i64,
+    trace_id: &str,
 ) -> anyhow::Result<Value> {
     let token_data = fetch_token_from_db(pool, user_id)
         .await?
@@ -41,17 +43,25 @@ pub async fn refresh_access_token(
         .await?;
 
     if !resp.status().is_success() {
+        tracing::error!(
+            trace_id = %trace_id,
+            user_id,
+            status = %resp.status(),
+            "Failed to refresh Google access token"
+        );
         return Err(anyhow::anyhow!(
             "Failed to refresh access token: HTTP {}",
             resp.status()
         ));
     }
 
+    tracing::info!(trace_id = %trace_id, user_id, "Google access token refreshed");
     Ok(resp.json::<Value>().await?)
 }
 
 /// Upload file ke Google Drive dengan retry max 3x jika 401/403.
 /// (Loop-based, no recursion -> FIX E0733)
+#[tracing::instrument(skip(client, pool, file_bytes), fields(trace_id = %trace_id))]
 pub async fn upload_file_to_google_drive(
     client: &reqwest::Client,
     pool: &PgPool,
@@ -59,10 +69,20 @@ pub async fn upload_file_to_google_drive(
     user_id: i64,
     file_bytes: Bytes,
     file_name: &str,
+    trace_id: &str,
 ) -> anyhow::Result<reqwest::Response> {
     let mut attempts: u8 = 0;
 
     loop {
+        tracing::info!(
+            trace_id = %trace_id,
+            user_id,
+            attempt = attempts + 1,
+            file_name = %file_name,
+            file_size_bytes = file_bytes.len(),
+            "Uploading file to Google Drive"
+        );
+
         let mut token_data = fetch_token_from_db(pool, user_id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("No token data available"))?;
@@ -93,6 +113,13 @@ pub async fn upload_file_to_google_drive(
             .await?;
 
         let status = resp.status().as_u16();
+        tracing::info!(
+            trace_id = %trace_id,
+            user_id,
+            attempt = attempts + 1,
+            status = status,
+            "Google Drive upload response received"
+        );
 
         // Token expired / forbidden -> refresh & retry
         if status == 401 || status == 403 {
@@ -103,7 +130,13 @@ pub async fn upload_file_to_google_drive(
                 ));
             }
 
-            let refreshed = refresh_access_token(client, pool, user_id).await?;
+            tracing::warn!(
+                trace_id = %trace_id,
+                user_id,
+                status = status,
+                "Google Drive upload unauthorized/forbidden, refreshing access token"
+            );
+            let refreshed = refresh_access_token(client, pool, user_id, trace_id).await?;
             let new_access = refreshed
                 .get("access_token")
                 .and_then(|v| v.as_str())

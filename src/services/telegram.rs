@@ -2,6 +2,7 @@ use crate::types::*;
 use reqwest::Url;
 use serde_json::json;
 
+#[tracing::instrument(skip(client, bot_token, text), fields(trace_id = %trace_id))]
 pub async fn send_telegram_message(
     client: &reqwest::Client,
     bot_token: &str,
@@ -9,7 +10,15 @@ pub async fn send_telegram_message(
     text: &str,
     reply_to: Option<i64>,
     parse_mode: Option<&str>,
+    trace_id: &str,
 ) -> anyhow::Result<()> {
+    tracing::debug!(
+        trace_id = %trace_id,
+        chat_id,
+        has_reply_to = reply_to.is_some(),
+        "Sending Telegram message via sendMessage"
+    );
+
     let mut body = json!({
         "chat_id": chat_id,
         "text": text
@@ -35,15 +44,23 @@ pub async fn send_telegram_message(
         return Err(anyhow::anyhow!("Telegram API error: {}", err_text));
     }
 
+    tracing::debug!(trace_id = %trace_id, chat_id, "Telegram message sent");
     Ok(())
 }
 
+#[tracing::instrument(skip(client, bot_token), fields(trace_id = %trace_id))]
 pub async fn download_telegram_file(
     client: &reqwest::Client,
     bot_token: &str,
     file_id: &str,
+    trace_id: &str,
 ) -> anyhow::Result<(bytes::Bytes, String)> {
     // 1) getFile
+    tracing::debug!(
+        trace_id = %trace_id,
+        file_id = %file_id,
+        "Requesting Telegram getFile metadata"
+    );
     let get_file_url = format!("https://api.telegram.org/bot{}/getFile?file_id={}", bot_token, file_id);
     let meta = client.get(get_file_url).send().await?.json::<TgGetFileResponse>().await?;
 
@@ -51,6 +68,11 @@ pub async fn download_telegram_file(
         return Err(anyhow::anyhow!("Failed to get file URL from Telegram"));
     }
     let file_path = meta.result.ok_or_else(|| anyhow::anyhow!("Telegram getFile missing result"))?.file_path;
+    tracing::debug!(
+        trace_id = %trace_id,
+        file_path = %file_path,
+        "Resolved Telegram file path"
+    );
 
     // 2) download file bytes
     let file_url = format!("https://api.telegram.org/file/bot{}/{}", bot_token, file_path);
@@ -60,5 +82,10 @@ pub async fn download_telegram_file(
     }
 
     let bytes = resp.bytes().await?;
+    tracing::info!(
+        trace_id = %trace_id,
+        file_size_bytes = bytes.len(),
+        "Downloaded Telegram file bytes"
+    );
     Ok((bytes, file_path))
 }
