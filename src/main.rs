@@ -86,9 +86,9 @@ async fn main() -> anyhow::Result<()> {
         .on_request(
             |request: &axum::http::Request<axum::body::Body>, _span: &tracing::Span| {
                 tracing::info!(
-                    method = %request.method(),
-                    uri = %request.uri(),
-                    "request started"
+                    http_method = %request.method(),
+                    path = %request.uri().path(),
+                    "request initiate"
                 );
             },
         )
@@ -97,9 +97,10 @@ async fn main() -> anyhow::Result<()> {
              latency: std::time::Duration,
              _span: &tracing::Span| {
                 tracing::info!(
-                    status = %response.status(),
+                    status = response.status().as_u16(),
+                    success = response.status().is_success(),
                     latency_ms = latency.as_millis(),
-                    "request finished"
+                    "response final"
                 );
             },
         )
@@ -110,7 +111,7 @@ async fn main() -> anyhow::Result<()> {
                 tracing::error!(
                     failure_classification = ?failure_classification,
                     latency_ms = latency.as_millis(),
-                    "request failed"
+                    "request failure"
                 );
             },
         );
@@ -129,39 +130,28 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tracing::instrument(
-    skip(st, headers, request),
-    fields(trace_id = tracing::field::Empty)
-)]
+#[tracing::instrument(skip(st, headers, request))]
 async fn webhook(
     State(st): State<AppState>,
     headers: HeaderMap,
     request: Request,
 ) -> impl IntoResponse {
-    let trace_id = headers
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    tracing::Span::current().record("trace_id", tracing::field::display(&trace_id));
-
     let incoming_secret = headers
         .get("X-Telegram-Bot-Api-Secret-Token")
         .and_then(|v| v.to_str().ok());
 
     if incoming_secret != Some(st.cfg.telegram_webhook_secret.as_str()) {
         tracing::warn!(
-            trace_id = %trace_id,
             "Unauthorized webhook request: missing or invalid Telegram secret token header"
         );
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     }
-    tracing::debug!(trace_id = %trace_id, "Webhook secret verification passed");
+    tracing::debug!("Webhook secret verification passed");
 
     let body_bytes = match body::to_bytes(request.into_body(), usize::MAX).await {
         Ok(bytes) => bytes,
         Err(e) => {
-            tracing::warn!(trace_id = %trace_id, "Failed to read webhook body: {:?}", e);
+            tracing::warn!(error = ?e, "Failed to read webhook body");
             return (StatusCode::BAD_REQUEST, "Invalid webhook body").into_response();
         }
     };
@@ -169,11 +159,11 @@ async fn webhook(
     let payload: TelegramWebhook = match serde_json::from_slice(&body_bytes) {
         Ok(payload) => payload,
         Err(e) => {
-            tracing::warn!(trace_id = %trace_id, "Failed to parse webhook payload: {:?}", e);
+            tracing::warn!(error = ?e, "Failed to parse webhook payload");
             return (StatusCode::BAD_REQUEST, "Invalid Telegram webhook payload").into_response();
         }
     };
-    tracing::debug!(trace_id = %trace_id, "Telegram webhook payload parsed");
+    tracing::debug!("Telegram webhook payload parsed");
 
     // JS: requestBody.message || {}
     let message = match payload.message {
@@ -185,20 +175,21 @@ async fn webhook(
         Some(id) => id,
         None => return (StatusCode::BAD_REQUEST, "Invalid Telegram message format").into_response(),
     };
-    tracing::info!(trace_id = %trace_id, chat_id, "Extracted Telegram chat_id");
-
-    let reply_to = message.message_id;
+    tracing::info!(
+        chat_id,
+        has_message_id = message.message_id.is_some(),
+        "Extracted Telegram chat_id"
+    );
 
     // cek user
     let is_allowed = match tokens::check_user(&st.pool, chat_id).await {
         Ok(v) => v,
         Err(e) => {
-            tracing::error!(trace_id = %trace_id, chat_id, "DB error: {:?}", e);
+            tracing::error!(chat_id, error = ?e, "DB error");
             return (StatusCode::INTERNAL_SERVER_ERROR, "DB error").into_response();
         }
     };
     tracing::info!(
-        trace_id = %trace_id,
         chat_id,
         is_allowed,
         "Authorization check completed"
@@ -206,7 +197,6 @@ async fn webhook(
 
     if !is_allowed {
         tracing::warn!(
-            trace_id = %trace_id,
             chat_id,
             "Unauthorized user attempted to use webhook"
         );
@@ -217,7 +207,6 @@ async fn webhook(
             "Unauthorized user\nPlease contact the admin to get access",
             None,
             None,
-            &trace_id,
         ).await;
 
         let username = message.chat.as_ref().and_then(|c| c.username.clone()).unwrap_or_default();
@@ -233,31 +222,28 @@ async fn webhook(
             &admin_text,
             None,
             Some("HTML"),
-            &trace_id,
         ).await;
 
         return (StatusCode::OK, "Unauthorized user").into_response();
     }
 
     // handle upload
-    tracing::info!(trace_id = %trace_id, chat_id, "Starting handle_telegram_upload");
-    let result_text = match handle_telegram_upload(&st, &message, chat_id, &trace_id).await {
+    tracing::info!(chat_id, "Starting upload step");
+    let result_text = match handle_telegram_upload(&st, &message, chat_id).await {
         Ok(t) => {
             tracing::info!(
-                trace_id = %trace_id,
                 chat_id,
-                success = true,
-                "handle_telegram_upload finished"
+                upload_success = true,
+                "Upload step completed"
             );
             t
         }
         Err(e) => {
-            tracing::error!(trace_id = %trace_id, chat_id, "Upload handling error: {:?}", e);
+            tracing::error!(chat_id, error = ?e, "Upload handling error");
             tracing::info!(
-                trace_id = %trace_id,
                 chat_id,
-                success = false,
-                "handle_telegram_upload finished"
+                upload_success = false,
+                "Upload step completed"
             );
             format!("Upload handling error: {}", e)
         }
@@ -269,27 +255,24 @@ async fn webhook(
         &st.cfg.bot_token,
         chat_id,
         &result_text,
-        reply_to,
         None,
-        &trace_id,
+        None,
     ).await;
 
     if let Err(e) = send_res {
-        // mirip JS: Telegram API error => 502
-        tracing::error!(trace_id = %trace_id, chat_id, "Telegram send error: {:?}", e);
+        tracing::error!(chat_id, error = ?e, "Telegram send failed");
         return (StatusCode::BAD_GATEWAY, format!("Error: {}", e)).into_response();
     }
-    tracing::info!(trace_id = %trace_id, chat_id, "Telegram reply sent successfully");
+    tracing::info!(chat_id, "Telegram send succeeded");
 
     (StatusCode::OK, "Message processed successfully").into_response()
 }
 
-#[tracing::instrument(skip(st, message), fields(trace_id = %trace_id))]
+#[tracing::instrument(skip(st, message))]
 async fn handle_telegram_upload(
     st: &AppState,
     message: &TelegramMessage,
     user_id: i64,
-    trace_id: &str,
 ) -> anyhow::Result<String> {
     let (file_id, file_name, media_type) = if let Some(doc) = &message.document {
         (
@@ -311,28 +294,26 @@ async fn handle_telegram_upload(
         let d = message.date.unwrap_or(0);
         (last.file_id.clone(), format!("IMG_{}.jpg", d), "photo")
     } else {
-        tracing::info!(trace_id = %trace_id, user_id, "No supported file type found");
+        tracing::info!(user_id, "No supported file type found");
         return Ok("No supported file type found".to_string());
     };
     tracing::info!(
-        trace_id = %trace_id,
         user_id,
         media_type,
         file_name = %file_name,
         "Detected media for upload"
     );
 
-    tracing::info!(trace_id = %trace_id, user_id, "Downloading file from Telegram");
+    tracing::info!(user_id, "Downloading file from Telegram");
     let (file_bytes, _path) =
-        telegram::download_telegram_file(&st.http, &st.cfg.bot_token, &file_id, trace_id).await?;
+        telegram::download_telegram_file(&st.http, &st.cfg.bot_token, &file_id).await?;
     tracing::info!(
-        trace_id = %trace_id,
         user_id,
         file_size_bytes = file_bytes.len(),
         "Downloaded file from Telegram"
     );
 
-    tracing::info!(trace_id = %trace_id, user_id, "Uploading file to Google Drive");
+    tracing::info!(user_id, "Uploading file to Google Drive");
     let upload_resp = google_drive::upload_file_to_google_drive(
         &st.http,
         &st.pool,
@@ -340,10 +321,8 @@ async fn handle_telegram_upload(
         user_id,
         file_bytes,
         &file_name,
-        trace_id,
     ).await?;
     tracing::info!(
-        trace_id = %trace_id,
         user_id,
         status = %upload_resp.status(),
         "Google Drive upload completed"

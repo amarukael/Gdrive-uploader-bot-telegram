@@ -2,7 +2,7 @@ use crate::types::*;
 use reqwest::Url;
 use serde_json::json;
 
-#[tracing::instrument(skip(client, bot_token, text), fields(trace_id = %trace_id))]
+#[tracing::instrument(skip(client, bot_token, text))]
 pub async fn send_telegram_message(
     client: &reqwest::Client,
     bot_token: &str,
@@ -10,13 +10,14 @@ pub async fn send_telegram_message(
     text: &str,
     reply_to: Option<i64>,
     parse_mode: Option<&str>,
-    trace_id: &str,
 ) -> anyhow::Result<()> {
-    tracing::debug!(
-        trace_id = %trace_id,
+    tracing::info!(
+        operation = "send_message",
+        endpoint = "sendMessage",
+        http_method = "POST",
         chat_id,
         has_reply_to = reply_to.is_some(),
-        "Sending Telegram message via sendMessage"
+        "request to telegram"
     );
 
     let mut body = json!({
@@ -32,60 +33,175 @@ pub async fn send_telegram_message(
     }
 
     let url = format!("https://api.telegram.org/bot{}/sendMessage", bot_token);
-    let resp = client
+    let resp = match client
         .post(url)
         .header("Content-Type", "application/json")
         .json(&body)
         .send()
-        .await?;
+        .await
+    {
+        Ok(resp) => resp,
+        Err(e) => {
+            tracing::error!(
+                operation = "send_message",
+                endpoint = "sendMessage",
+                http_method = "POST",
+                chat_id,
+                success = false,
+                error = ?e,
+                "response from telegram"
+            );
+            return Err(e.into());
+        }
+    };
 
-    if !resp.status().is_success() {
+    let status = resp.status();
+    tracing::info!(
+        operation = "send_message",
+        endpoint = "sendMessage",
+        http_method = "POST",
+        chat_id,
+        status = status.as_u16(),
+        success = status.is_success(),
+        "response from telegram"
+    );
+
+    if !status.is_success() {
         let err_text = resp.text().await.unwrap_or_default();
         return Err(anyhow::anyhow!("Telegram API error: {}", err_text));
     }
 
-    tracing::debug!(trace_id = %trace_id, chat_id, "Telegram message sent");
     Ok(())
 }
 
-#[tracing::instrument(skip(client, bot_token), fields(trace_id = %trace_id))]
+#[tracing::instrument(skip(client, bot_token))]
 pub async fn download_telegram_file(
     client: &reqwest::Client,
     bot_token: &str,
     file_id: &str,
-    trace_id: &str,
 ) -> anyhow::Result<(bytes::Bytes, String)> {
-    // 1) getFile
-    tracing::debug!(
-        trace_id = %trace_id,
+    tracing::info!(
+        operation = "get_file",
+        endpoint = "getFile",
+        http_method = "GET",
         file_id = %file_id,
-        "Requesting Telegram getFile metadata"
+        "request to telegram"
     );
     let get_file_url = format!("https://api.telegram.org/bot{}/getFile?file_id={}", bot_token, file_id);
-    let meta = client.get(get_file_url).send().await?.json::<TgGetFileResponse>().await?;
+    let get_file_resp = match client.get(get_file_url).send().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            tracing::error!(
+                operation = "get_file",
+                endpoint = "getFile",
+                http_method = "GET",
+                file_id = %file_id,
+                success = false,
+                error = ?e,
+                "response from telegram"
+            );
+            return Err(e.into());
+        }
+    };
+    let get_file_status = get_file_resp.status();
+    tracing::info!(
+        operation = "get_file",
+        endpoint = "getFile",
+        http_method = "GET",
+        file_id = %file_id,
+        status = get_file_status.as_u16(),
+        success = get_file_status.is_success(),
+        "response from telegram"
+    );
+    if !get_file_status.is_success() {
+        return Err(anyhow::anyhow!(
+            "Failed to get file metadata from Telegram: HTTP {}",
+            get_file_status
+        ));
+    }
+
+    let meta = match get_file_resp.json::<TgGetFileResponse>().await {
+        Ok(meta) => meta,
+        Err(e) => {
+            tracing::error!(
+                operation = "get_file",
+                endpoint = "getFile",
+                http_method = "GET",
+                file_id = %file_id,
+                success = false,
+                error = ?e,
+                "response from telegram"
+            );
+            return Err(e.into());
+        }
+    };
 
     if !meta.ok {
         return Err(anyhow::anyhow!("Failed to get file URL from Telegram"));
     }
     let file_path = meta.result.ok_or_else(|| anyhow::anyhow!("Telegram getFile missing result"))?.file_path;
-    tracing::debug!(
-        trace_id = %trace_id,
-        file_path = %file_path,
-        "Resolved Telegram file path"
-    );
 
-    // 2) download file bytes
+    tracing::info!(
+        operation = "download_file",
+        endpoint = "file_download",
+        http_method = "GET",
+        file_path = %file_path,
+        "request to telegram"
+    );
     let file_url = format!("https://api.telegram.org/file/bot{}/{}", bot_token, file_path);
-    let resp = client.get(Url::parse(&file_url)?).send().await?;
-    if !resp.status().is_success() {
-        return Err(anyhow::anyhow!("Failed to download telegram file: HTTP {}", resp.status()));
+    let resp = match client.get(Url::parse(&file_url)?).send().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            tracing::error!(
+                operation = "download_file",
+                endpoint = "file_download",
+                http_method = "GET",
+                file_path = %file_path,
+                success = false,
+                error = ?e,
+                "response from telegram"
+            );
+            return Err(e.into());
+        }
+    };
+    let status = resp.status();
+    if !status.is_success() {
+        tracing::info!(
+            operation = "download_file",
+            endpoint = "file_download",
+            http_method = "GET",
+            file_path = %file_path,
+            status = status.as_u16(),
+            success = false,
+            "response from telegram"
+        );
+        return Err(anyhow::anyhow!("Failed to download telegram file: HTTP {}", status));
     }
 
-    let bytes = resp.bytes().await?;
+    let bytes = match resp.bytes().await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::error!(
+                operation = "download_file",
+                endpoint = "file_download",
+                http_method = "GET",
+                file_path = %file_path,
+                success = false,
+                error = ?e,
+                "response from telegram"
+            );
+            return Err(e.into());
+        }
+    };
     tracing::info!(
-        trace_id = %trace_id,
+        operation = "download_file",
+        endpoint = "file_download",
+        http_method = "GET",
+        file_path = %file_path,
+        status = status.as_u16(),
+        success = true,
         file_size_bytes = bytes.len(),
-        "Downloaded Telegram file bytes"
+        "response from telegram"
     );
     Ok((bytes, file_path))
 }
