@@ -180,6 +180,7 @@ async fn webhook(
         has_message_id = message.message_id.is_some(),
         "Extracted Telegram chat_id"
     );
+    let reply_to = message.message_id;
 
     // cek user
     let is_allowed = match tokens::check_user(&st.pool, chat_id).await {
@@ -250,14 +251,7 @@ async fn webhook(
     };
 
     // reply ke user
-    let send_res = telegram::send_telegram_message(
-        &st.http,
-        &st.cfg.bot_token,
-        chat_id,
-        &result_text,
-        None,
-        None,
-    ).await;
+    let send_res = send_status_message_with_reply_fallback(&st, chat_id, &result_text, reply_to).await;
 
     if let Err(e) = send_res {
         tracing::error!(chat_id, error = ?e, "Telegram send failed");
@@ -266,6 +260,125 @@ async fn webhook(
     tracing::info!(chat_id, "Telegram send succeeded");
 
     (StatusCode::OK, "Message processed successfully").into_response()
+}
+
+#[tracing::instrument(skip(st, text))]
+async fn send_status_message_with_reply_fallback(
+    st: &AppState,
+    chat_id: i64,
+    text: &str,
+    reply_to: Option<i64>,
+) -> Result<(), telegram::TelegramSendError> {
+    tracing::info!(
+        operation = "status_result_send",
+        chat_id,
+        message_id = ?reply_to,
+        reply_enabled = reply_to.is_some(),
+        fallback_attempt = 0_u8,
+        "First Telegram status send attempt"
+    );
+
+    match telegram::send_telegram_message(
+        &st.http,
+        &st.cfg.bot_token,
+        chat_id,
+        text,
+        reply_to,
+        None,
+    )
+    .await
+    {
+        Ok(()) => {
+            tracing::info!(
+                operation = "status_result_send",
+                chat_id,
+                message_id = ?reply_to,
+                reply_enabled = reply_to.is_some(),
+                fallback_attempt = 0_u8,
+                success = true,
+                "Final Telegram send result"
+            );
+            Ok(())
+        }
+        Err(err) => {
+            let should_fallback = reply_to.is_some() && err.is_reply_target_error();
+            if !should_fallback {
+                tracing::error!(
+                    operation = "status_result_send",
+                    chat_id,
+                    message_id = ?reply_to,
+                    reply_enabled = reply_to.is_some(),
+                    fallback_attempt = 0_u8,
+                    status = ?err.status_code().map(|s| s.as_u16()),
+                    success = false,
+                    telegram_error_description = err.description().unwrap_or("unknown"),
+                    error = ?err,
+                    "Final Telegram send result"
+                );
+                return Err(err);
+            }
+
+            tracing::warn!(
+                operation = "status_result_send",
+                chat_id,
+                message_id = ?reply_to,
+                reply_enabled = true,
+                fallback_attempt = 1_u8,
+                status = ?err.status_code().map(|s| s.as_u16()),
+                success = false,
+                telegram_error_description = err.description().unwrap_or("unknown"),
+                "Fallback triggered because reply target was invalid"
+            );
+
+            tracing::info!(
+                operation = "status_result_send",
+                chat_id,
+                message_id = ?reply_to,
+                reply_enabled = false,
+                fallback_attempt = 1_u8,
+                "Second Telegram status send attempt without reply"
+            );
+
+            match telegram::send_telegram_message(
+                &st.http,
+                &st.cfg.bot_token,
+                chat_id,
+                text,
+                None,
+                None,
+            )
+            .await
+            {
+                Ok(()) => {
+                    tracing::info!(
+                        operation = "status_result_send",
+                        chat_id,
+                        message_id = ?reply_to,
+                        reply_enabled = false,
+                        fallback_attempt = 1_u8,
+                        success = true,
+                        "Final Telegram send result"
+                    );
+                    Ok(())
+                }
+                Err(fallback_err) => {
+                    tracing::error!(
+                        operation = "status_result_send",
+                        chat_id,
+                        message_id = ?reply_to,
+                        reply_enabled = false,
+                        fallback_attempt = 1_u8,
+                        status = ?fallback_err.status_code().map(|s| s.as_u16()),
+                        success = false,
+                        telegram_error_description = fallback_err.description().unwrap_or("unknown"),
+                        error = ?fallback_err,
+                        "Final Telegram send result"
+                    );
+                    Err(fallback_err)
+                }
+            }
+        }
+    }
 }
 
 #[tracing::instrument(skip(st, message))]

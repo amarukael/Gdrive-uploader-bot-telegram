@@ -1,6 +1,86 @@
 use crate::types::*;
-use reqwest::Url;
+use reqwest::{StatusCode, Url};
+use serde::Deserialize;
 use serde_json::json;
+
+#[derive(Debug)]
+pub struct TelegramApiError {
+    pub status: StatusCode,
+    pub error_code: Option<i64>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum TelegramSendError {
+    Transport(reqwest::Error),
+    Api(TelegramApiError),
+}
+
+impl TelegramSendError {
+    pub fn status_code(&self) -> Option<StatusCode> {
+        match self {
+            Self::Transport(_) => None,
+            Self::Api(err) => Some(err.status),
+        }
+    }
+
+    pub fn description(&self) -> Option<&str> {
+        match self {
+            Self::Transport(_) => None,
+            Self::Api(err) => err.description.as_deref(),
+        }
+    }
+
+    pub fn is_reply_target_error(&self) -> bool {
+        let Self::Api(err) = self else {
+            return false;
+        };
+
+        if err.status != StatusCode::BAD_REQUEST {
+            return false;
+        }
+
+        let desc = err
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        desc.contains("message to be replied not found")
+            || desc.contains("reply_to_message_id")
+            || (desc.contains("reply") && desc.contains("not found"))
+    }
+}
+
+impl std::fmt::Display for TelegramSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(err) => write!(f, "Telegram transport error: {}", err),
+            Self::Api(err) => write!(
+                f,
+                "Telegram API error (status={} error_code={:?} description={:?})",
+                err.status.as_u16(),
+                err.error_code,
+                err.description
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TelegramSendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Transport(err) => Some(err),
+            Self::Api(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TelegramErrorResponse {
+    error_code: Option<i64>,
+    description: Option<String>,
+}
 
 #[tracing::instrument(skip(client, bot_token, text))]
 pub async fn send_telegram_message(
@@ -10,13 +90,14 @@ pub async fn send_telegram_message(
     text: &str,
     reply_to: Option<i64>,
     parse_mode: Option<&str>,
-) -> anyhow::Result<()> {
+) -> Result<(), TelegramSendError> {
     tracing::info!(
         operation = "send_message",
         endpoint = "sendMessage",
         http_method = "POST",
         chat_id,
-        has_reply_to = reply_to.is_some(),
+        message_id = ?reply_to,
+        reply_enabled = reply_to.is_some(),
         "request to telegram"
     );
 
@@ -47,11 +128,13 @@ pub async fn send_telegram_message(
                 endpoint = "sendMessage",
                 http_method = "POST",
                 chat_id,
+                message_id = ?reply_to,
+                reply_enabled = reply_to.is_some(),
                 success = false,
                 error = ?e,
                 "response from telegram"
             );
-            return Err(e.into());
+            return Err(TelegramSendError::Transport(e));
         }
     };
 
@@ -61,6 +144,8 @@ pub async fn send_telegram_message(
         endpoint = "sendMessage",
         http_method = "POST",
         chat_id,
+        message_id = ?reply_to,
+        reply_enabled = reply_to.is_some(),
         status = status.as_u16(),
         success = status.is_success(),
         "response from telegram"
@@ -68,7 +153,26 @@ pub async fn send_telegram_message(
 
     if !status.is_success() {
         let err_text = resp.text().await.unwrap_or_default();
-        return Err(anyhow::anyhow!("Telegram API error: {}", err_text));
+        let parsed = serde_json::from_str::<TelegramErrorResponse>(&err_text).ok();
+        let error_code = parsed.as_ref().and_then(|v| v.error_code);
+        let description = parsed.as_ref().and_then(|v| v.description.clone());
+        tracing::warn!(
+            operation = "send_message",
+            endpoint = "sendMessage",
+            http_method = "POST",
+            chat_id,
+            message_id = ?reply_to,
+            reply_enabled = reply_to.is_some(),
+            status = status.as_u16(),
+            success = false,
+            telegram_error_description = description.as_deref().unwrap_or("unknown"),
+            "response from telegram"
+        );
+        return Err(TelegramSendError::Api(TelegramApiError {
+            status,
+            error_code,
+            description,
+        }));
     }
 
     Ok(())
